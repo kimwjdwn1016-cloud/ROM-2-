@@ -18,6 +18,7 @@ let bleCharacteristic = null;
 let readTimer = null;
 let readInProgress = false;
 let packetCount = 0;
+let resettingSession = false;
 
 function showToast(message) {
   const toast = $("#toast");
@@ -151,12 +152,12 @@ function setAngle(value, log = true, origin = "demo") {
   let event = origin === "ble" ? "센서 측정" : "각도 시뮬레이션";
   let isRep = false;
 
-  if (angle >= target && !hasReachedTarget) {
+  if (parsed >= target && !hasReachedTarget) {
     hasReachedTarget = true;
     event = "목표 도달";
     playTargetSound();
     showToast(`목표 각도 ${target}°에 도달했어요. 신호음을 확인하세요.`);
-  } else if (hasReachedTarget && angle <= 10) {
+  } else if (hasReachedTarget && parsed <= 10) {
     reps += 1;
     hasReachedTarget = false;
     event = "반복 인정";
@@ -224,42 +225,46 @@ $("#zeroBtn").addEventListener("click", () => {
   addHistory("영점 보정");
   showToast("데모 기준 자세를 0°로 설정했어요.");
 });
-$("#resetBtn").addEventListener("click", () => {
+$("#resetBtn").addEventListener("click", async () => {
+  if (resettingSession) return;
   prepareAudio();
-  reps = 0;
-  maxAngle = 0;
-  hasReachedTarget = false;
-  setAngle(0, false);
-  history = [];
-  renderHistory();
-  updateUI();
-  showToast("세션을 초기화했어요.");
-});
-$("#soundEnabled").addEventListener("change", updateUI);
-$("#soundTestBtn").addEventListener("click", () => {
-  if (!$("#soundEnabled").checked) {
-    $("#soundEnabled").checked = true;
+  resettingSession = true;
+  $("#resetBtn").disabled = true;
+  try {
+    if (sourceMode === "ble") {
+      if (!bleCharacteristic || !bleServer?.connected) {
+        throw new Error("BLE 장치를 다시 연결해 주세요.");
+      }
+      if (!bleCharacteristic.properties.write) {
+        throw new Error("RESET을 지원하는 새 ESP32 코드를 업로드해 주세요.");
+      }
+      const command = new TextEncoder().encode("RESET");
+      if (typeof bleCharacteristic.writeValueWithResponse === "function") {
+        await bleCharacteristic.writeValueWithResponse(command);
+      } else {
+        await bleCharacteristic.writeValue(command);
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+      if (!bleServer?.connected) throw new Error("초기화 중 BLE 연결이 끊어졌습니다.");
+    }
+    reps = 0;
+    maxAngle = 0;
+    hasReachedTarget = false;
+    if (sourceMode !== "ble") {
+      angle = 0;
+      slider.value = 0;
+    }
+    history = [];
+    renderHistory();
     updateUI();
+    showToast(sourceMode === "ble" ? "ESP32에 초기화 명령을 보냈어요." : "세션을 초기화했어요.");
+  } catch (error) {
+    console.error("Session reset failed:", error);
+    showToast(`초기화 실패: ${error.message}`);
+  } finally {
+    resettingSession = false;
+    $("#resetBtn").disabled = false;
   }
-  prepareAudio();
-  playTargetSound();
-});
-$("#clearHistoryBtn").addEventListener("click", () => {
-  history = [];
-  renderHistory();
-  showToast("측정 기록을 지웠어요.");
-});
-$("#exportBtn").addEventListener("click", () => {
-  const rows = [["시간","관절각","이벤트","반복 누계"], ...history.map(r => [r.time, `${r.angle}°`, r.event, r.reps])];
-  const csv = "\uFEFF" + rows.map(row => row.map(v => `"${String(v).replaceAll('"','""')}"`).join(",")).join("\r\n");
-  const blob = new Blob([csv], {type:"text/csv;charset=utf-8;"});
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "rom-session-record.csv";
-  a.click();
-  URL.revokeObjectURL(url);
-  showToast("현재 기록을 CSV 파일로 내보냈어요.");
 });
 
 function validUuid(value) {
@@ -298,6 +303,7 @@ function stopReadPolling() {
 }
 
 function handleSensorPayload(dataView) {
+  if (resettingSession) return;
   const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength);
   const raw = new TextDecoder("utf-8").decode(bytes).replace(/\0/g, "").trim();
   if (!raw) return;
